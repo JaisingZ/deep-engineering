@@ -6,6 +6,9 @@
     python3 skills/human-writing-style/scripts/lint.py path/to/article.md
     python3 skills/human-writing-style/scripts/lint.py path/to/article.md --rules path/to/style-rules.md
     python3 skills/human-writing-style/scripts/lint.py --self-test
+
+违规必须改完。提示（warning）不影响退出码，用来提醒段尾引用、主语连发、没有短段、
+没有内心活动这类深层信号。提示可以保留，但要说得出理由。
 """
 
 from __future__ import annotations
@@ -32,6 +35,12 @@ HEADING_RE = re.compile(r"^#{1,6}\s+\S")
 IMAGE_RE = re.compile(r"^!\[[^\]]*\]\([^)]*\)\s*$")
 LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
 TABLE_RE = re.compile(r"^\s*\|.+\|\s*$")
+LINK_TAIL_RE = re.compile(r"\[[^\]\n]+\]\([^)\n]+\)\s*$")
+APPENDIX_START_RE = re.compile(r"^\s*(?:\*\*|__)?【附：.+?全文】(?:\*\*|__)?\s*$")
+APPENDIX_END_RE = re.compile(r"^\s*(?:\*\*|__)?【.+?全文完】(?:\*\*|__)?\s*$")
+LEADING_NOISE_RE = re.compile(r"^[\s*_>`\-\u3000\u201c\u201d\u300c\u300d\uff08(\[]+")
+ASCII_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.+-]*")
+PRONOUNS = "我它他她你"
 # 表情、杂项符号、装饰符号、区域旗帜。变体选择符和零宽连接符跟着表情一起吃掉。
 EMOJI_RE = re.compile(
     "["
@@ -60,6 +69,12 @@ THRESHOLD_KEYS = (
     "ending_sentences_max",
     "chain_min_distinct",
     "stack_opener_min",
+    "citation_tail_pct_max",
+    "citation_min_paragraphs",
+    "short_para_han_max",
+    "short_para_min",
+    "short_min_paragraphs",
+    "same_opener_run_max",
 )
 
 LIST_FENCES = (
@@ -70,6 +85,9 @@ LIST_FENCES = (
     "chain-anchors",
     "chain-markers",
     "emoji",
+    "meta-evidence",
+    "inner-state",
+    "placeholders",
 )
 
 
@@ -83,6 +101,12 @@ class Rules:
     ending_sentences_max: int
     chain_min_distinct: int
     stack_opener_min: int
+    citation_tail_pct_max: int
+    citation_min_paragraphs: int
+    short_para_han_max: int
+    short_para_min: int
+    short_min_paragraphs: int
+    same_opener_run_max: int
     banned: list[str]
     colloquial_banned: list[str]
     colloquial_allowed: list[str]
@@ -91,6 +115,9 @@ class Rules:
     chain_markers: list[str]
     stacking: list[list[str]]
     emoji_literals: list[str]
+    meta_evidence: list[str]
+    inner_state: list[str]
+    placeholders: list[str]
     source: str
 
 
@@ -114,7 +141,12 @@ class Report:
     banned_hits: int = 0
     chain_hit: bool = False
     stacking_hits: int = 0
+    citation_tails: int = 0
+    short_paragraphs: int = 0
+    longest_opener_run: int = 0
+    inner_state_hits: int = 0
     violations: list[Violation] = field(default_factory=list)
+    warnings: list[Violation] = field(default_factory=list)
 
 
 class ConfigError(Exception):
@@ -177,6 +209,12 @@ def parse_rules(path: Path) -> Rules:
         ending_sentences_max=values["ending_sentences_max"],
         chain_min_distinct=values["chain_min_distinct"],
         stack_opener_min=values["stack_opener_min"],
+        citation_tail_pct_max=values["citation_tail_pct_max"],
+        citation_min_paragraphs=values["citation_min_paragraphs"],
+        short_para_han_max=values["short_para_han_max"],
+        short_para_min=values["short_para_min"],
+        short_min_paragraphs=values["short_min_paragraphs"],
+        same_opener_run_max=values["same_opener_run_max"],
         banned=lists["banned"],
         colloquial_banned=lists["colloquial-banned"],
         colloquial_allowed=lists["colloquial-allowed"],
@@ -185,6 +223,9 @@ def parse_rules(path: Path) -> Rules:
         chain_markers=lists["chain-markers"],
         stacking=stacking,
         emoji_literals=lists["emoji"],
+        meta_evidence=lists["meta-evidence"],
+        inner_state=lists["inner-state"],
+        placeholders=lists["placeholders"],
         source=str(path),
     )
 
@@ -235,6 +276,22 @@ def blocks_of(lines: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
     if current:
         grouped.append(current)
     return grouped
+
+
+def main_prose(grouped: list[list[tuple[int, str]]]) -> list[list[tuple[int, str]]]:
+    """筛出正文段，并跳过【附：…全文】到【…全文完】之间的附件块，避免附件挡住收尾检查。"""
+    kept: list[list[tuple[int, str]]] = []
+    in_appendix = False
+    for block in grouped:
+        first = block[0][1].strip()
+        last = block[-1][1].strip()
+        if APPENDIX_START_RE.match(first):
+            in_appendix = True
+        if not in_appendix and is_prose(block):
+            kept.append(block)
+        if APPENDIX_END_RE.match(last):
+            in_appendix = False
+    return kept
 
 
 def is_prose(block: list[tuple[int, str]]) -> bool:
@@ -325,6 +382,27 @@ def ladder_hit(text: str, tokens: list[str]) -> bool:
     return pattern.search(text) is not None
 
 
+def sentence_opener(sentence: str) -> str | None:
+    """取句首主语的粗略近似：英文词整个取，人称代词取一个字，其余取前两个汉字。"""
+    text = LEADING_NOISE_RE.sub("", sentence)
+    if not text:
+        return None
+    word = ASCII_WORD_RE.match(text)
+    if word:
+        return word.group(0)
+    if text[0] in PRONOUNS:
+        return text[0]
+    hans = HAN_RE.findall(text[:4])
+    if len(hans) >= 2 and text[:2] == "".join(hans[:2]):
+        return text[:2]
+    return None
+
+
+def split_sentences(body: str) -> list[str]:
+    parts = re.split(r"(?<=[。！？!?])", body)
+    return [part.strip() for part in parts if part.strip()]
+
+
 def excerpt(text: str, limit: int = 36) -> str:
     flat = re.sub(r"\s+", " ", text).strip()
     if len(flat) <= limit:
@@ -352,6 +430,8 @@ def lint_text(text: str, rules: Rules, path: str = "<memory>") -> Report:
     banned_hits: list[tuple[int, str, str]] = []
     label_lines: list[int] = []
     marker_lines: dict[str, list[int]] = {marker: [] for marker in rules.chain_markers}
+    meta_hits: list[tuple[int, str]] = []
+    placeholder_hits: list[tuple[int, str]] = []
 
     for lineno, line in lines:
         visible = INLINE_CODE_RE.sub("", line)
@@ -376,6 +456,11 @@ def lint_text(text: str, rules: Rules, path: str = "<memory>") -> Report:
         for marker in rules.chain_markers:
             if marker in visible:
                 marker_lines[marker].append(lineno)
+        for _, _, term in find_terms(visible, rules.meta_evidence):
+            meta_hits.append((lineno, term))
+        for _, _, term in find_terms(line, rules.placeholders):
+            placeholder_hits.append((lineno, term))
+        report.inner_state_hits += len(find_terms(visible, rules.inner_state))
 
     present = [marker for marker, spots in marker_lines.items() if spots]
     anchors_present = [marker for marker in rules.chain_anchors if marker_lines.get(marker)]
@@ -415,8 +500,9 @@ def lint_text(text: str, rules: Rules, path: str = "<memory>") -> Report:
                 why = f"「{opener}」在同一段出现 {opener_count} 次"
             report.violations.append(Violation("stacking", start, f"层层叠加第 {start} 行：{why}"))
 
-    if prose:
-        last = prose[-1]
+    ending_prose = main_prose(grouped)
+    if ending_prose:
+        last = ending_prose[-1]
         body = "".join(line for _, line in last)
         start = last[0][0]
         sentences = len(SENTENCE_END_RE.findall(body))
@@ -470,8 +556,84 @@ def lint_text(text: str, rules: Rules, path: str = "<memory>") -> Report:
             )
         )
 
+    for lineno, term in meta_hits:
+        report.violations.append(
+            Violation("元话语", lineno, f"证据元话语第 {lineno} 行：{term}。直接说事实，来源放进文末参考")
+        )
+    for lineno, term in placeholder_hits:
+        report.violations.append(
+            Violation("占位", lineno, f"残留占位第 {lineno} 行：{term}…。请作者补上，或删掉这一句")
+        )
+
+    _deep_warnings(report, prose, rules)
+
     report.violations.sort(key=lambda item: (item.line is None, item.line or 0, item.kind))
+    report.warnings.sort(key=lambda item: (item.line is None, item.line or 0, item.kind))
     return report
+
+
+def _deep_warnings(report: Report, prose: list[list[tuple[int, str]]], rules: Rules) -> None:
+    bodies = [("".join(line.strip() for _, line in block), block[0][0]) for block in prose]
+
+    tails = [start for body, start in bodies if LINK_TAIL_RE.search(body)]
+    report.citation_tails = len(tails)
+    if len(bodies) >= rules.citation_min_paragraphs and bodies:
+        pct = len(tails) * 100 // len(bodies)
+        if pct > rules.citation_tail_pct_max:
+            shown = "、".join(str(n) for n in tails[:8])
+            report.warnings.append(
+                Violation(
+                    "段尾引用",
+                    tails[0],
+                    f"段尾引用：{len(tails)}/{len(bodies)} 段以链接结尾（{pct}%，上限 "
+                    f"{rules.citation_tail_pct_max}%），第 {shown} 行。来源挪到文末参考",
+                )
+            )
+
+    shorts = [start for body, start in bodies if 0 < han_count(body) <= rules.short_para_han_max]
+    report.short_paragraphs = len(shorts)
+    if len(bodies) >= rules.short_min_paragraphs and len(shorts) < rules.short_para_min:
+        report.warnings.append(
+            Violation(
+                "短段",
+                None,
+                f"短段：没有不超过 {rules.short_para_han_max} 个汉字的独立段落。"
+                "长段后面接一句短的，用来转场或下判断",
+            )
+        )
+
+    run_word: str | None = None
+    run_len = 0
+    run_start = 0
+    flagged: set[tuple[int, str]] = set()
+    for body, start in bodies:
+        for sentence in split_sentences(LINK_TAIL_RE.sub("", body)):
+            opener = sentence_opener(sentence)
+            if opener is not None and opener == run_word:
+                run_len += 1
+            else:
+                run_word, run_len, run_start = opener, 1, start
+            report.longest_opener_run = max(report.longest_opener_run, run_len if run_word else 0)
+            if run_word and run_len > rules.same_opener_run_max and (run_start, run_word) not in flagged:
+                flagged.add((run_start, run_word))
+                report.warnings.append(
+                    Violation(
+                        "主语连发",
+                        run_start,
+                        f"主语连发第 {run_start} 行起：连续 {run_len} 句以「{run_word}」开头。"
+                        "工具连续做的事合成一句，人的判断单独写",
+                    )
+                )
+
+    if bodies and report.inner_state_hits == 0:
+        report.warnings.append(
+            Violation(
+                "内心活动",
+                None,
+                "内心活动：全文找不到「以为 / 没想到 / 心里 / 紧张」这类词。"
+                "素材卡里有作者的真实感受就写一处；没有就问作者，不要编",
+            )
+        )
 
 
 def format_report(report: Report) -> str:
@@ -483,7 +645,7 @@ def format_report(report: Report) -> str:
         f"- 规则：{show_path(report.rules_path)}",
         "- 允许的口语：" + "、".join(rules.colloquial_allowed),
         "- 热梗上限：{}（{}）".format(rules.meme_max, "、".join(rules.memes)),
-        "- 人工不判：自嘲 1–2 处；标题用亲历型，或问句/反差钩子；每个数字都要有场景；不规定篇长",
+        "- 人工不判：自嘲 1–2 处；标题用亲历型，或问句/反差钩子；每个数字都要有场景；不规定篇长；素材卡是否覆盖三类",
         "",
         "计数",
         f"- 正文段：{report.prose_paragraphs}",
@@ -494,19 +656,31 @@ def format_report(report: Report) -> str:
         f"- 禁用词：{report.banned_hits}",
         f"- 连接词链：{chain}",
         f"- 层层叠加：{report.stacking_hits}",
+        f"- 段尾引用：{report.citation_tails} / {report.prose_paragraphs}",
+        f"- 短段（≤{rules.short_para_han_max} 字）：{report.short_paragraphs}",
+        f"- 同主语最长连发：{report.longest_opener_run} / {rules.same_opener_run_max}",
+        f"- 内心活动词：{report.inner_state_hits}",
         "",
     ]
-    if not report.violations:
+    if report.violations:
+        lines.append(f"违规（{len(report.violations)}）")
+        for index, item in enumerate(report.violations, start=1):
+            lines.append(f"{index}. {item.message}")
+    else:
         lines.append("违规")
         lines.append("- 无")
-        lines.append("")
-        lines.append("结果：通过")
-        return "\n".join(lines) + "\n"
-    lines.append(f"违规（{len(report.violations)}）")
-    for index, item in enumerate(report.violations, start=1):
-        lines.append(f"{index}. {item.message}")
     lines.append("")
-    lines.append(f"结果：未通过（{len(report.violations)} 条）")
+    if report.warnings:
+        lines.append(f"提示（{len(report.warnings)}，不影响通过，保留要有理由）")
+        for index, item in enumerate(report.warnings, start=1):
+            lines.append(f"{index}. {item.message}")
+        lines.append("")
+    if report.violations:
+        lines.append(f"结果：未通过（{len(report.violations)} 条）")
+    elif report.warnings:
+        lines.append(f"结果：通过（{len(report.warnings)} 条提示）")
+    else:
+        lines.append("结果：通过")
     return "\n".join(lines) + "\n"
 
 
@@ -587,6 +761,49 @@ def self_test(rules: Rules) -> None:
         "yyds",
         "这个方案 YYDS。\n",
         lambda report: any(item.kind == "口语" for item in report.violations),
+    )
+
+    def warned(kind: str):
+        return lambda report: any(item.kind == kind for item in report.warnings)
+
+    def not_warned(kind: str):
+        return lambda report: not any(item.kind == kind for item in report.warnings)
+
+    tails = "\n\n".join(f"第 {i} 段讲了一件事，交代得很完整。 [记录](notes.md)" for i in range(1, 6)) + "\n"
+    check("citation-tail", tails, warned("段尾引用"))
+    check("citation-tail-clean", tails, lambda report: not report.violations)
+    inline = "\n\n".join(f"第 {i} 段讲了一件事，交代得很完整。" for i in range(1, 6))
+    inline += "\n\n参考见 [记录](notes.md) 这一份。\n"
+    check("citation-inline", inline, not_warned("段尾引用"))
+
+    flat = "\n\n".join("这一段写了二十多个汉字，长度和别的段落差不多齐整。" for _ in range(5)) + "\n"
+    check("no-short", flat, warned("短段"))
+    check("has-short", flat + "\n一次通过。\n", not_warned("短段"))
+
+    check("opener-run", "Codex 读出分区表。Codex 备份分区。Codex 比对哈希。\n", warned("主语连发"))
+    check("opener-two", "Codex 读出分区表。Codex 备份分区。分区都对上了，我才点头。\n", not_warned("主语连发"))
+    check("opener-pronoun", "我接好网线。我打开后台。我登录进去。\n", warned("主语连发"))
+
+    check(
+        "meta",
+        "现场材料显示，它能登录。\n",
+        lambda report: any(item.kind == "元话语" for item in report.violations),
+    )
+    check(
+        "placeholder",
+        "切分区那一下，【待作者补：当时怎么想】。\n",
+        lambda report: any(item.kind == "占位" for item in report.violations),
+    )
+    check("no-inner", "网线接好了。后台能打开。\n", warned("内心活动"))
+    check("has-inner", "我以为是信号的问题。\n", not_warned("内心活动"))
+    bad_before_appendix = (
+        "第一句就很长，已经超过一行能读完的程度，所以不该拿来收尾。第二句还在总结。\n\n"
+        "**【附：配置清单全文】**\n\n- 条目一\n\n**【配置清单全文完】**\n"
+    )
+    check(
+        "appendix-ending",
+        bad_before_appendix,
+        lambda report: any(item.kind == "ending" for item in report.violations),
     )
 
 
