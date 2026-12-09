@@ -190,11 +190,25 @@ BUILDERS = {"cover": build_cover, "pipeline": build_pipeline, "compare": build_c
 
 
 # ---------------------------------------------------------------- render
+CHROME_PATHS = (
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+)
+
+
 def chrome_bin():
-    for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
-        if shutil.which(b):
-            return b
-    sys.exit("no headless Chrome/Chromium found")
+    env = os.environ.get("CHROME_BIN")
+    if env and Path(env).exists():
+        return env
+    for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
+        found = shutil.which(b)
+        if found:
+            return found
+    for p in CHROME_PATHS:
+        if Path(p).exists():
+            return p
+    sys.exit("no headless Chrome/Chromium found (set CHROME_BIN)")
 
 
 def render_html(html_str, w, h, out, keep_html=False):
